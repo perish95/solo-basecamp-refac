@@ -23,6 +23,9 @@ public class AiProperties {
   /** 리뷰 요약에 쓸 모델 ID. 비어 있으면 {@link #model} 을 쓴다. */
   private String summaryModel;
 
+  /** Claude API 키. 비어 있으면 환경변수 ANTHROPIC_API_KEY 를 쓴다. application-local.yml 에만 적는다. */
+  private String apiKey;
+
   /** Claude API 호출 타임아웃(초). */
   private int timeoutSeconds = 30;
 
