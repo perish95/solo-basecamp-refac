@@ -246,6 +246,78 @@ class Nl2SqlServiceTest {
   }
 
   @Test
+  void search_지역가격만다른질문_틀재사용_LLM한번_값만바꿔실행() {
+    // given
+    givenLlmReturns(
+        new SqlGeneration(
+            false,
+            "",
+            "SELECT camp_id FROM v_ai_camps WHERE address LIKE '%강원%' AND price <= 100000"
+                + " AND camp_types LIKE '%글램핑%' LIMIT 20"));
+    given(queryExecutor.findCampIds(any())).willReturn(List.of());
+
+    // when
+    service.search(USER_ID, "강원도 10만원 이하 글램핑");
+    AiSearchResponse second = service.search(USER_ID, "경기도 5만원 이하 글램핑 알려줘");
+
+    // then
+    verify(llmClient, times(1)).generateStructured(any(), any(), any());
+    ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+    verify(queryExecutor, times(2)).findCampIds(sql.capture());
+    assertThat(sql.getAllValues().get(1))
+        .contains("'%경기%'", "price <= 50000", "'%글램핑%'")
+        .doesNotContain("강원", "100000");
+    assertThat(second.explanation()).contains("'경기'", "50,000원 이하");
+  }
+
+  @Test
+  void search_비교낱말이다르면_틀을공유하지않음() {
+    // given
+    givenLlmReturns(
+        new SqlGeneration(
+            false, "", "SELECT camp_id FROM v_ai_camps WHERE price >= 50000 LIMIT 20"));
+    given(queryExecutor.findCampIds(any())).willReturn(List.of());
+
+    // when
+    service.search(USER_ID, "5만원 이상");
+    service.search(USER_ID, "5만원 이하");
+
+    // then
+    verify(llmClient, times(2)).generateStructured(any(), any(), any());
+  }
+
+  @Test
+  void search_틀을만들수없으면_값그대로인키로만캐시() {
+    // given: 질문의 20개와 SQL 의 20 이 두 군데라 어느 쪽이 값인지 알 수 없다
+    givenLlmReturns(
+        new SqlGeneration(
+            false, "", "SELECT camp_id FROM v_ai_camps WHERE review_count >= 20 LIMIT 20"));
+    given(queryExecutor.findCampIds(any())).willReturn(List.of());
+
+    // when
+    service.search(USER_ID, "리뷰 20개 이상");
+    service.search(USER_ID, "리뷰 20개 이상?");
+    service.search(USER_ID, "리뷰 30개 이상");
+
+    // then: 같은 질문은 캐시, 값이 다른 질문은 새로 생성
+    verify(llmClient, times(2)).generateStructured(any(), any(), any());
+  }
+
+  @Test
+  void search_표현불가판정은_값이다른질문에쓰지않음() {
+    // given
+    givenLlmReturns(new SqlGeneration(true, "거리 계산은 할 수 없어요.", ""));
+
+    // when
+    for (String q : List.of("강원도에서 가까운 곳", "경기도에서 가까운 곳")) {
+      assertThatThrownBy(() -> service.search(USER_ID, q)).isInstanceOf(BusinessException.class);
+    }
+
+    // then
+    verify(llmClient, times(2)).generateStructured(any(), any(), any());
+  }
+
+  @Test
   void normalize_공백정리와소문자() {
     assertThat(Nl2SqlService.normalize("  A  b\tC ")).isEqualTo("a b c");
   }
