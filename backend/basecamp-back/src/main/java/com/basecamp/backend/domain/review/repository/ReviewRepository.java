@@ -65,6 +65,6 @@ public interface ReviewRepository extends JpaRepository<Review, Long> {
             """)
   ReviewStats findStatsByCampId(@Param("campId") Long campId);
 
-  // 리뷰 AI 요약 입력용: 캠핑장의 최근 리뷰 100건 (본문·평점만 쓰므로 연관 엔티티는 로딩하지 않는다).
-  List<Review> findTop100ByCamp_CampIdOrderByCreatedAtDescReviewIdDesc(Long campId);
+  // 리뷰 AI 요약 입력용: 캠핑장의 최근 리뷰 50건 (본문·평점만 쓰므로 연관 엔티티는 로딩하지 않는다).
+  List<Review> findTop50ByCamp_CampIdOrderByCreatedAtDescReviewIdDesc(Long campId);
 }

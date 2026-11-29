@@ -8,9 +8,14 @@ import com.basecamp.backend.domain.ai.dto.response.AiSearchResponse;
 import com.basecamp.backend.domain.camp.dto.response.CampResponseDto;
 import com.basecamp.backend.domain.camp.entity.Camp;
 import com.basecamp.backend.domain.camp.repository.CampRepository;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
@@ -24,19 +29,22 @@ import org.springframework.util.StringUtils;
 /**
  * 자연어 캠핑장 검색 (NL2SQL).
  *
- * <p>흐름: 질문 → Claude 가 SQL 생성 → {@link SqlValidator} 검증 → 읽기 전용 계정으로 실행 → camp_id 로 기존 캠핑장 조회.
+ * <p>흐름: 질문 → (캐시에 없으면) Claude 가 SQL 생성 → {@link SqlValidator} 검증 → 읽기 전용 계정으로 실행 → camp_id 로 기존
+ * 캠핑장 조회. 해석 문구는 {@link SqlExplainer} 가 검증된 SQL 로 만든다.
  *
  * <p>LLM 은 camp_id 만 고르고, 응답 데이터는 기존 Repository/DTO 로 만든다 — 응답 형식이 일반 검색과 같고, 모델이 임의 컬럼을 노출할 수도 없다.
  * LLM 호출(수 초)은 DB 트랜잭션 밖에서 하고, 캠핑장 조회만 짧은 읽기 트랜잭션으로 묶는다.
+ *
+ * <p>같은 질문(공백·대소문자 정리 후)은 {@link #SQL_CACHE_TTL} 동안 생성된 SQL 을 재사용한다. SQL 실행은 매번 하므로 결과는 항상 최신이다. 서버
+ * 메모리 캐시라 재시작하면 비워진다.
  */
 @Slf4j
 @Service
 public class Nl2SqlService {
 
-  /** explanation 이 가드레일을 통과하지 못했을 때 대신 보여줄 문구. */
-  static final String FALLBACK_EXPLANATION = "질문을 검색 조건으로 바꿔 찾았어요.";
-
-  private static final int MAX_MESSAGE_LENGTH = 200;
+  static final Duration SQL_CACHE_TTL = Duration.ofHours(24);
+  static final int SQL_CACHE_MAX_SIZE = 1000;
+  private static final int MAX_REASON_LENGTH = 200;
 
   private final AiProperties properties;
   private final ObjectProvider<LlmClient> llmClient;
@@ -45,6 +53,12 @@ public class Nl2SqlService {
   private final AiReadOnlyQueryExecutor queryExecutor;
   private final CampRepository campRepository;
   private final TransactionTemplate readOnlyTx;
+  private final Clock clock;
+
+  /** 정규화한 질문 → 검증을 통과한 생성 결과(또는 표현 불가 판정). */
+  private final Map<String, CachedGeneration> sqlCache = new ConcurrentHashMap<>();
+
+  private record CachedGeneration(SqlGeneration generation, Instant cachedAt) {}
 
   public Nl2SqlService(
       AiProperties properties,
@@ -53,7 +67,8 @@ public class Nl2SqlService {
       SqlValidator sqlValidator,
       AiReadOnlyQueryExecutor queryExecutor,
       CampRepository campRepository,
-      PlatformTransactionManager transactionManager) {
+      PlatformTransactionManager transactionManager,
+      Clock clock) {
     this.properties = properties;
     this.llmClient = llmClient;
     this.rateLimiter = rateLimiter;
@@ -62,6 +77,7 @@ public class Nl2SqlService {
     this.campRepository = campRepository;
     this.readOnlyTx = new TransactionTemplate(transactionManager);
     this.readOnlyTx.setReadOnly(true);
+    this.clock = clock;
   }
 
   public AiSearchResponse search(Long userId, String query) {
@@ -71,47 +87,78 @@ public class Nl2SqlService {
     }
     rateLimiter.acquire(userId);
 
-    // 개인정보를 가리고 태그 문자를 무력화한 뒤 태그로 감싸 지시문과 구분한다(프롬프트 인젝션 완화).
-    // 실제 방어는 검증기와 DB 권한이 맡는다. 로그에도 가린 질문만 남긴다.
+    // 개인정보를 가리고 태그 문자를 무력화한다(프롬프트 인젝션 완화). 실제 방어는 검증기와 DB 권한이 맡는다.
+    // 캐시 키와 로그에도 가린 질문만 쓴다.
     String question = AiTextGuard.sanitizeInput(query);
-    SqlGeneration generation =
-        client.generateStructured(
-            Nl2SqlPrompt.SYSTEM, "<question>\n" + question + "\n</question>", SqlGeneration.class);
+    String cacheKey = normalize(question);
+    SqlGeneration generation = cachedOrGenerate(client, question, cacheKey);
 
     if (generation.unsupported()) {
       log.info("[NL2SQL] 표현 불가 질의: query={}, reason={}", question, generation.reason());
       String reason = generation.reason();
-      throw isSafeMessage(reason)
+      throw isSafeReason(reason)
           ? new BusinessException(ErrorCode.AI_QUERY_UNSUPPORTED, reason)
           : new BusinessException(ErrorCode.AI_QUERY_UNSUPPORTED);
     }
 
-    String sql = sqlValidator.validate(generation.sql());
-    log.info("[NL2SQL] query={}, sql={}", question, sql);
-
+    String sql = generation.sql();
     List<Long> campIds;
     try {
       campIds = queryExecutor.findCampIds(sql);
     } catch (DataAccessException e) {
-      // 존재하지 않는 컬럼, 타임아웃, 권한 부족 등. 모델이 만든 SQL 의 문제라 사용자에게는 재질문을 안내한다.
+      // 존재하지 않는 컬럼, 타임아웃, 권한 부족 등. 모델이 만든 SQL 의 문제라 캐시에서 빼고 사용자에게는 재질문을 안내한다.
+      sqlCache.remove(cacheKey);
       log.warn("[NL2SQL] SQL 실행 실패: sql={}, cause={}", sql, e.getMostSpecificCause().getMessage());
       throw new BusinessException(ErrorCode.AI_SQL_REJECTED);
     }
 
-    String explanation = generation.explanation();
-    if (!isSafeMessage(explanation)) {
-      log.warn("[NL2SQL] explanation 가드레일 실패, 기본 문구로 대체: {}", explanation);
-      explanation = FALLBACK_EXPLANATION;
-    }
-    return new AiSearchResponse(loadCampsInOrder(campIds), explanation);
+    return new AiSearchResponse(loadCampsInOrder(campIds), SqlExplainer.explain(sql));
   }
 
-  /**
-   * 모델이 쓴 문장(reason, explanation)은 사용자 화면에 그대로 나간다. 질문에 심은 지시로 엉뚱한 안내문을 띄우지 못하게 길이와 개인정보 패턴을 확인한다.
-   */
-  private static boolean isSafeMessage(String text) {
+  /** 캐시에 유효한 결과가 있으면 쓰고, 없으면 Claude 로 만든다. 검증을 통과한 SQL 과 표현 불가 판정만 캐시한다. */
+  private SqlGeneration cachedOrGenerate(LlmClient client, String question, String cacheKey) {
+    Instant now = clock.instant();
+    CachedGeneration cached = sqlCache.get(cacheKey);
+    if (cached != null && isFresh(cached, now)) {
+      log.info("[NL2SQL] 캐시 사용: query={}", question);
+      return cached.generation();
+    }
+
+    SqlGeneration generation =
+        client.generateStructured(
+            Nl2SqlPrompt.SYSTEM, "<question>\n" + question + "\n</question>", SqlGeneration.class);
+    if (!generation.unsupported()) {
+      String sql = sqlValidator.validate(generation.sql());
+      log.info("[NL2SQL] query={}, sql={}", question, sql);
+      generation = new SqlGeneration(false, "", sql);
+    }
+    put(cacheKey, new CachedGeneration(generation, now), now);
+    return generation;
+  }
+
+  private void put(String key, CachedGeneration value, Instant now) {
+    if (sqlCache.size() >= SQL_CACHE_MAX_SIZE) {
+      sqlCache.values().removeIf(entry -> !isFresh(entry, now));
+      if (sqlCache.size() >= SQL_CACHE_MAX_SIZE) {
+        sqlCache.clear();
+      }
+    }
+    sqlCache.put(key, value);
+  }
+
+  private static boolean isFresh(CachedGeneration entry, Instant now) {
+    return entry.cachedAt().plus(SQL_CACHE_TTL).isAfter(now);
+  }
+
+  /** 공백을 하나로 줄이고 앞뒤 공백·대소문자 차이를 없앤다. "강원도 캠핑장" 과 "강원도 캠핑장" 을 같은 질문으로 본다. */
+  static String normalize(String question) {
+    return question.strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
+  }
+
+  /** 모델이 쓴 거절 이유는 사용자 화면에 그대로 나간다. 질문에 심은 지시로 엉뚱한 안내문을 띄우지 못하게 길이와 개인정보 패턴을 확인한다. */
+  private static boolean isSafeReason(String text) {
     return StringUtils.hasText(text)
-        && text.length() <= MAX_MESSAGE_LENGTH
+        && text.length() <= MAX_REASON_LENGTH
         && !AiTextGuard.containsPii(text);
   }
 

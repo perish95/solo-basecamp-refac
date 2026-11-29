@@ -3,15 +3,19 @@ package com.basecamp.backend.domain.ai.client;
 import com.anthropic.client.AnthropicClient;
 import com.anthropic.core.JsonValue;
 import com.anthropic.errors.AnthropicException;
+import com.anthropic.models.messages.CacheControlEphemeral;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.OutputConfig;
 import com.anthropic.models.messages.StopReason;
 import com.anthropic.models.messages.StructuredMessage;
 import com.anthropic.models.messages.StructuredMessageCreateParams;
 import com.anthropic.models.messages.StructuredOutputConfig;
+import com.anthropic.models.messages.TextBlockParam;
+import com.anthropic.models.messages.Usage;
 import com.basecamp.backend.common.exception.BusinessException;
 import com.basecamp.backend.common.exception.ErrorCode;
 import com.basecamp.backend.domain.ai.config.AiProperties;
+import java.util.List;
 import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -26,6 +30,9 @@ import org.springframework.stereotype.Component;
  *   <li>서버 측 fallback: 안전 분류기가 요청을 거절(refusal)하면 API 가 다른 모델로 자동 재시도한다. 지원하는 모델에만 붙인다 (Haiku 등은 이
  *       기능이 없다).
  *   <li>stop_reason 을 content 보다 먼저 확인한다 — 거절/잘린 응답을 정상 결과로 파싱하지 않기 위해.
+ *   <li>프롬프트 캐싱: 매번 같은 시스템 프롬프트에 캐시 지점을 둔다. 5분 안에 다시 부르면 그 부분 입력이 할인된다. 최소 길이(Haiku 5.5 는 512 토큰)보다
+ *       짧으면 조용히 캐시되지 않는다.
+ *   <li>모든 호출 전에 {@link AiDailyLimiter} 로 서비스 전체 하루 상한을 확인한다.
  * </ul>
  */
 @Slf4j
@@ -48,6 +55,7 @@ public class AnthropicLlmClient implements LlmClient {
 
   private final AnthropicClient client;
   private final AiProperties properties;
+  private final AiDailyLimiter dailyLimiter;
 
   @Override
   public <T> T generateStructured(String systemPrompt, String userMessage, Class<T> outputType) {
@@ -61,7 +69,12 @@ public class AnthropicLlmClient implements LlmClient {
         MessageCreateParams.builder()
             .model(model)
             .maxTokens(MAX_TOKENS)
-            .system(systemPrompt)
+            .systemOfTextBlockParams(
+                List.of(
+                    TextBlockParam.builder()
+                        .text(systemPrompt)
+                        .cacheControl(CacheControlEphemeral.builder().build())
+                        .build()))
             .addUserMessage(userMessage)
             .outputConfig(
                 StructuredOutputConfig.<T>builder()
@@ -75,6 +88,7 @@ public class AnthropicLlmClient implements LlmClient {
     }
     StructuredMessageCreateParams<T> params = builder.build();
 
+    dailyLimiter.acquire();
     StructuredMessage<T> response;
     try {
       response = client.messages().create(params);
@@ -83,10 +97,16 @@ public class AnthropicLlmClient implements LlmClient {
       throw new BusinessException(ErrorCode.AI_UPSTREAM_ERROR);
     }
 
-    log.debug(
-        "[AI] usage input={} output={}",
-        response.usage().inputTokens(),
-        response.usage().outputTokens());
+    // 토큰 절감 효과를 비교할 수 있게 기능(출력 타입)·모델·캐시 토큰까지 남긴다.
+    Usage usage = response.usage();
+    log.info(
+        "[AI] usage feature={} model={} input={} output={} cacheRead={} cacheWrite={}",
+        outputType.getSimpleName(),
+        model,
+        usage.inputTokens(),
+        usage.outputTokens(),
+        usage.cacheReadInputTokens().orElse(0L),
+        usage.cacheCreationInputTokens().orElse(0L));
 
     StopReason stopReason = response.stopReason().orElse(null);
     if (StopReason.REFUSAL.equals(stopReason)) {

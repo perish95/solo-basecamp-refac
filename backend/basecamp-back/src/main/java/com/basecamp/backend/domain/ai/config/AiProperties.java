@@ -29,6 +29,9 @@ public class AiProperties {
   /** Claude API 호출 타임아웃(초). */
   private int timeoutSeconds = 30;
 
+  /** 서비스 전체 하루 Claude 호출 상한 (기능·사용자 합산, 인스턴스별). 넘으면 503(AI006). */
+  private int dailyMaxCalls = 1000;
+
   private Datasource datasource = new Datasource();
 
   /** 리뷰 요약에 실제로 쓸 모델 ID. */

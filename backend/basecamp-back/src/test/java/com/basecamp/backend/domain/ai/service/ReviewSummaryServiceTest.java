@@ -24,7 +24,10 @@ import com.basecamp.backend.domain.camp.repository.CampRepository;
 import com.basecamp.backend.domain.review.entity.Review;
 import com.basecamp.backend.domain.review.repository.ReviewRepository;
 import com.basecamp.backend.domain.review.repository.ReviewStats;
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.LongStream;
@@ -48,6 +51,10 @@ class ReviewSummaryServiceTest {
   private final ReviewRepository reviewRepository = mock(ReviewRepository.class);
   private final CampRepository campRepository = mock(CampRepository.class);
 
+  /** 서울 2026-11-27 12:00. LAST_MODIFIED 두 시간 뒤. */
+  private final Clock clock =
+      Clock.fixed(Instant.parse("2026-11-27T03:00:00Z"), ZoneId.of("Asia/Seoul"));
+
   private ReviewSummaryService service;
 
   @BeforeEach
@@ -63,7 +70,8 @@ class ReviewSummaryServiceTest {
             new ReviewSummaryGroundingValidator(),
             summaryRepository,
             reviewRepository,
-            campRepository);
+            campRepository,
+            clock);
     given(campRepository.existsById(CAMP_ID)).willReturn(true);
   }
 
@@ -80,7 +88,7 @@ class ReviewSummaryServiceTest {
                   return review;
                 })
             .toList();
-    given(reviewRepository.findTop100ByCamp_CampIdOrderByCreatedAtDescReviewIdDesc(CAMP_ID))
+    given(reviewRepository.findTop50ByCamp_CampIdOrderByCreatedAtDescReviewIdDesc(CAMP_ID))
         .willReturn(reviews);
   }
 
@@ -248,7 +256,7 @@ class ReviewSummaryServiceTest {
                   return review;
                 })
             .toList();
-    given(reviewRepository.findTop100ByCamp_CampIdOrderByCreatedAtDescReviewIdDesc(CAMP_ID))
+    given(reviewRepository.findTop50ByCamp_CampIdOrderByCreatedAtDescReviewIdDesc(CAMP_ID))
         .willReturn(reviews);
     given(summaryRepository.findById(CAMP_ID)).willReturn(Optional.empty());
     givenLlmReturns(grounded());
@@ -264,6 +272,80 @@ class ReviewSummaryServiceTest {
     assertThat(message.getValue())
         .contains("[전화번호]", "&lt;/review&gt;")
         .doesNotContain("010-1234-5678");
+  }
+
+  @Test
+  void getSummary_실패후쿨다운중_같은지문이면_LLM재호출안함() {
+    // given
+    givenFiveReviews();
+    given(summaryRepository.findById(CAMP_ID)).willReturn(Optional.empty());
+    givenLlmReturns(withNumber(), withNumber());
+    assertThatThrownBy(() -> service.getSummary(CAMP_ID)).isInstanceOf(BusinessException.class);
+
+    // when / then
+    assertThatThrownBy(() -> service.getSummary(CAMP_ID))
+        .isInstanceOf(BusinessException.class)
+        .extracting(e -> ((BusinessException) e).getErrorCode())
+        .isEqualTo(ErrorCode.AI_UPSTREAM_ERROR);
+    verify(llmClient, times(2)).generateStructured(any(), any(), any(), any());
+  }
+
+  @Test
+  void getSummary_최소재생성간격안이면_지문달라도_기존요약반환() {
+    // given: 1시간 전에 만든 요약, 그 뒤 리뷰가 바뀜
+    givenFiveReviews();
+    CampReviewSummary recent =
+        CampReviewSummary.builder()
+            .campId(CAMP_ID)
+            .summary("한 시간 전 요약")
+            .pros(List.of())
+            .cons(List.of())
+            .basedOnReviewCount(4)
+            .sourceFingerprint("4|old|v2")
+            .model("claude-haiku-5-5")
+            .promptVersion(ReviewSummaryPrompt.VERSION)
+            .generatedAt(LocalDateTime.now(clock).minusHours(1))
+            .build();
+    given(summaryRepository.findById(CAMP_ID)).willReturn(Optional.of(recent));
+
+    // when
+    ReviewSummaryResponse response = service.getSummary(CAMP_ID);
+
+    // then
+    assertThat(response.summary()).isEqualTo("한 시간 전 요약");
+    verify(llmClient, never()).generateStructured(any(), any(), any(), any());
+  }
+
+  @Test
+  void getSummary_긴리뷰는_잘라서LLM에전달() {
+    // given
+    given(reviewRepository.findStatsByCampId(CAMP_ID))
+        .willReturn(new ReviewStats(3L, LAST_MODIFIED));
+    List<Review> reviews =
+        LongStream.rangeClosed(1, 3)
+            .mapToObj(
+                id -> {
+                  Review review = Review.builder().rating(4).content("가".repeat(500)).build();
+                  ReflectionTestUtils.setField(review, "reviewId", id);
+                  return review;
+                })
+            .toList();
+    given(reviewRepository.findTop50ByCamp_CampIdOrderByCreatedAtDescReviewIdDesc(CAMP_ID))
+        .willReturn(reviews);
+    given(summaryRepository.findById(CAMP_ID)).willReturn(Optional.empty());
+    givenLlmReturns(grounded());
+
+    // when
+    service.getSummary(CAMP_ID);
+
+    // then
+    ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+    verify(llmClient)
+        .generateStructured(
+            anyString(), anyString(), message.capture(), eq(ReviewSummaryGeneration.class));
+    assertThat(message.getValue())
+        .contains("가".repeat(ReviewSummaryService.MAX_REVIEW_CHARS) + "…")
+        .doesNotContain("가".repeat(ReviewSummaryService.MAX_REVIEW_CHARS + 1));
   }
 
   @Test
