@@ -169,11 +169,11 @@ minio:
   allowed-extensions: jpg,jpeg,png,gif,webp                       # 허용 확장자
 
 # LLM 연동 (Claude API) — 자연어 캠핑장 검색(NL2SQL)
-# API 키는 환경변수 ANTHROPIC_API_KEY 로만 주입한다(SDK 가 직접 읽음). yml 에 적지 말 것.
+# API 키는 application-local.yml 의 ai.api-key(git 제외) 또는 환경변수 ANTHROPIC_API_KEY 로 넣는다. 이 파일에는 적지 말 것.
+# ai.enabled 기본값은 false (AiProperties). application-local.yml 의 ai.enabled 또는 환경변수 AI_ENABLED 로 켠다.
 ai:
   # false 면 Claude 클라이언트 빈을 만들지 않고, AI 엔드포인트는 503(AI_DISABLED)을 돌려준다.
-  enabled: ${AI_ENABLED:false}
-  model: ${AI_MODEL:claude-opus-5-5}
+  model: ${AI_MODEL:claude-haiku-5-5}
   # 리뷰 요약 전용 모델. 비워 두면 위 model 을 쓴다. (예: claude-haiku-5-5 로 비용 절감)
   summary-model: ${AI_SUMMARY_MODEL:}
   timeout-seconds: ${AI_TIMEOUT_SECONDS:30}

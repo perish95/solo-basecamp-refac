@@ -30,8 +30,8 @@
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `AI_ENABLED` | `false` | `true` 여야 Claude 클라이언트가 만들어집니다. `false` 면 AI 엔드포인트는 503(AI001) |
-| `ANTHROPIC_API_KEY` | (없음) | Claude API 키. **yml 에 적지 말고 환경변수로만** 주입 |
-| `AI_MODEL` | `claude-opus-5-5` | 사용할 모델 ID |
+| `ANTHROPIC_API_KEY` | (없음) | Claude API 키. 환경변수 또는 `application-local.yml`(git 제외)의 `ai.api-key` 로 주입. **`application.yml` 에는 적지 말 것** |
+| `AI_MODEL` | `claude-haiku-5-5` | 사용할 모델 ID |
 | `AI_TIMEOUT_SECONDS` | `30` | Claude API 호출 타임아웃 |
 | `AI_DB_URL` / `AI_DB_USERNAME` / `AI_DB_PASSWORD` | (비어 있음) | 읽기 전용 계정. username 이 비어 있으면 `spring.datasource` 계정을 씀(로컬 편의용) |
 | `AI_SEARCH_MAX_REQUESTS` / `AI_SEARCH_WINDOW_MINUTES` | `20` / `60` | AI 검색 사용자별 호출 제한. 60분에 20번까지 |
