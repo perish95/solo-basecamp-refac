@@ -177,6 +177,8 @@ ai:
   # 리뷰 요약 전용 모델. 비워 두면 위 model 을 쓴다. (예: claude-haiku-5-5 로 비용 절감)
   summary-model: ${AI_SUMMARY_MODEL:}
   timeout-seconds: ${AI_TIMEOUT_SECONDS:30}
+  # 서비스 전체 하루 Claude 호출 상한 (기능·사용자 합산, 서버 메모리 기준). 넘으면 503(AI006)
+  daily-max-calls: ${AI_DAILY_MAX_CALLS:1000}
   # LLM 이 생성한 SQL 을 실행할 읽기 전용 계정. v_ai_camps 에 SELECT 권한만 준다.
   # username 을 비워 두면 spring.datasource 계정으로 실행한다(로컬 개발 편의용 — 운영에서는 반드시 분리).
   datasource:
