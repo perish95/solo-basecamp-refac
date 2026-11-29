@@ -12,6 +12,7 @@ import com.anthropic.models.messages.StructuredOutputConfig;
 import com.basecamp.backend.common.exception.BusinessException;
 import com.basecamp.backend.common.exception.ErrorCode;
 import com.basecamp.backend.domain.ai.config.AiProperties;
+import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -22,7 +23,8 @@ import org.springframework.stereotype.Component;
  *
  * <ul>
  *   <li>effort=low: 자연어→SQL 변환처럼 짧은 작업은 추론량을 줄여 지연을 낮춘다.
- *   <li>서버 측 fallback: 안전 분류기가 요청을 거절(refusal)하면 API 가 다른 모델로 자동 재시도한다.
+ *   <li>서버 측 fallback: 안전 분류기가 요청을 거절(refusal)하면 API 가 다른 모델로 자동 재시도한다. 지원하는 모델에만 붙인다 (Haiku 등은 이
+ *       기능이 없다).
  *   <li>stop_reason 을 content 보다 먼저 확인한다 — 거절/잘린 응답을 정상 결과로 파싱하지 않기 위해.
  * </ul>
  */
@@ -35,6 +37,15 @@ public class AnthropicLlmClient implements LlmClient {
   private static final long MAX_TOKENS = 4000L;
   private static final String FALLBACK_BETA = "server-side-fallback-2026-07-01";
 
+  /** 서버 측 fallback(`fallbacks` 파라미터)을 지원하는 모델. 목록에 없는 모델에는 보내지 않는다. */
+  private static final Set<String> FALLBACK_MODELS =
+      Set.of(
+          "claude-fable-5-2",
+          "claude-fable-5-1",
+          "claude-opus-5-5",
+          "claude-opus-5",
+          "claude-sonnet-5-5");
+
   private final AnthropicClient client;
   private final AiProperties properties;
 
@@ -46,7 +57,7 @@ public class AnthropicLlmClient implements LlmClient {
   @Override
   public <T> T generateStructured(
       String model, String systemPrompt, String userMessage, Class<T> outputType) {
-    StructuredMessageCreateParams<T> params =
+    StructuredMessageCreateParams.Builder<T> builder =
         MessageCreateParams.builder()
             .model(model)
             .maxTokens(MAX_TOKENS)
@@ -56,10 +67,13 @@ public class AnthropicLlmClient implements LlmClient {
                 StructuredOutputConfig.<T>builder()
                     .format(outputType)
                     .effort(OutputConfig.Effort.LOW)
-                    .build())
-            .putAdditionalHeader("anthropic-beta", FALLBACK_BETA)
-            .putAdditionalBodyProperty("fallbacks", JsonValue.from("default"))
-            .build();
+                    .build());
+    if (supportsServerFallback(model)) {
+      builder
+          .putAdditionalHeader("anthropic-beta", FALLBACK_BETA)
+          .putAdditionalBodyProperty("fallbacks", JsonValue.from("default"));
+    }
+    StructuredMessageCreateParams<T> params = builder.build();
 
     StructuredMessage<T> response;
     try {
@@ -99,5 +113,10 @@ public class AnthropicLlmClient implements LlmClient {
       log.error("[AI] 구조화 응답 파싱 실패: {}", e.getMessage());
       throw new BusinessException(ErrorCode.AI_UPSTREAM_ERROR);
     }
+  }
+
+  /** 지원하지 않는 모델(예: claude-haiku-5-5)에 fallbacks 를 보내면 요청이 거부될 수 있어 목록으로 확인한다. */
+  static boolean supportsServerFallback(String model) {
+    return FALLBACK_MODELS.contains(model);
   }
 }

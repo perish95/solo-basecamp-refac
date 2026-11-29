@@ -64,6 +64,7 @@ VIEW 는 기본값(`SQL SECURITY DEFINER`)으로 만들어지므로, 이 계정�
 - 구조화 출력: 응답을 `SqlGeneration` 레코드 스키마에 맞춰 받습니다(자유 텍스트 파싱 없음).
 - `effort: low`: 짧은 변환 작업이라 추론량을 줄여 지연을 낮춥니다.
 - 서버 측 fallback(`server-side-fallback-2026-07-01`, `fallbacks: "default"`): 안전 분류기가 거절하면 API 가 다른 모델로 자동 재시도합니다. 그래도 거절되면 AI002 로 응답합니다.
+  - 이 기능을 지원하는 모델(Opus 5.5·5, Sonnet 5.5, Fable 5.2·5.1)에만 붙입니다. `claude-haiku-5-5` 같은 미지원 모델은 fallback 없이 호출하고, 거절되면 바로 AI002 입니다 (`AnthropicLlmClient.FALLBACK_MODELS`).
 - 생성된 SQL 은 응답에 넣지 않고 서버 로그(`[NL2SQL] query=..., sql=...`)에만 남깁니다.
 
 ---
