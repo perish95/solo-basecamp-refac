@@ -233,6 +233,7 @@ domain/{도메인명}/
 ```
 docs/
 ├── guides/       # 따라 하는 사용법 (온보딩)
+│   ├── ai-nl2sql-guide.md         # AI 자연어 검색·리뷰 요약 (LLM 연동)
 │   ├── auth-guide.md              # 로그인이 필요한 API 만들기
 │   ├── docker-setting.md          # Docker / Redis 로컬 세팅
 │   ├── minio-setting.md           # MinIO 이미지 저장소 세팅
